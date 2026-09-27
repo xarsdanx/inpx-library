@@ -1,0 +1,67 @@
+# ВОССТАНОВЛЕНО из `docker inspect inpx-library` на хосте 192.168.0.110.
+# Оригинал /home/yunohost.app/inpx-library/docker-compose.yml УТРАЧЕН:
+# остался только .bak.search-author-fix размером 1334 байта, полностью состоящий из нулей.
+# Базовые параметры (image, ports, env, два bind-mount) сняты с работающего контейнера.
+#
+# ПАТЧИ ПРИМЕНЕНЫ. Смонтированы 10 файлов из ./patches:
+#   8 уцелевших файлов патчей (найдены в разных копиях) +
+#   2 модуля, восстановленных локально, потому что их не существовало нигде:
+#     src/utils/book-ref.js         - 5 функций (bookPagePath/readPagePath/
+#                                     apiBookPath/downloadBookPath/encodeBookRef),
+#                                     требуются shared.js; формат путей взят
+#                                     из роутов /book/:id, /read/:id,
+#                                     /download/:id, /api/books/:id/:variant
+#     src/telegram-bot-defaults.js  - 3 строки-значения по умолчанию для бота,
+#                                     требуются templates/admin.js
+# Оба файла - реконструкция по точкам вызова, а не оригиналы.
+#
+# 4 патча УТРАЧЕНЫ (на сервере лежат файлами из нулевых байт), не смонтированы,
+# остаются стоковые из образа:
+#   src/server.js
+#   src/templates.js
+#   src/routes/download.js
+#   src/services/conversion-cache.js
+# Проверено: оставшийся набор самосогласован - все 39 import-инструкций
+# в 7 JS-патчах резолвятся по именованным экспортам.
+#
+# Откат: закомментируйте блок volumes с patches и выполните `docker compose up -d`.
+
+services:
+  inpx-library:
+    image: inpx-library-calibre:local
+    container_name: inpx-library
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    volumes:
+      - inpx-library_app-code:/app
+      - /home/yunohost.app/filebrowser/books:/library:ro
+      - /home/yunohost.app/ssdata/inpx-library-data:/app/data
+      # --- patches ---
+      - ./patches/src/db.js:/app/src/db.js:ro
+      - ./patches/src/inpx.js:/app/src/inpx.js:ro
+      - ./patches/src/routes/admin.js:/app/src/routes/admin.js:ro
+      - ./patches/src/templates/admin.js:/app/src/templates/admin.js:ro
+      - ./patches/src/templates/library.js:/app/src/templates/library.js:ro
+      - ./patches/src/templates/shared.js:/app/src/templates/shared.js:ro
+      - ./patches/src/locales/ru.json:/app/src/locales/ru.json:ro
+      - ./patches/public/app.js:/app/public/app.js:ro
+      - ./patches/src/utils/book-ref.js:/app/src/utils/book-ref.js:ro
+      - ./patches/src/telegram-bot-defaults.js:/app/src/telegram-bot-defaults.js:ro
+      - ./patches/src/server-entry.js:/app/src/server-entry.js:ro
+      - ./patches/src/middleware/visit-tracker.js:/app/src/middleware/visit-tracker.js:ro
+      - ./patches/src/fb2.js:/app/src/fb2.js:ro
+    environment:
+      - LIBRARY_ROOT=/library
+      - INPX_FILE=/library/eBook/Библиотека Либрусек для архивов 18-05-2026.inpx
+      - PORT=3000
+      - TZ=Europe/Moscow
+      - NODE_ENV=production
+
+volumes:
+  # ВАЖНО: явный name. Без него compose префиксует том именем проекта и
+  # получилось бы `inpx-library_inpx-library_app-code` - НОВЫЙ пустой том,
+  # который замаскировал бы /app и стёр код приложения. Существующий том
+  # называется именно `inpx-library_app-code` (проверено docker inspect).
+  inpx-library_app-code:
+    name: inpx-library_app-code

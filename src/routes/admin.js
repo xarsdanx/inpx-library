@@ -1,0 +1,1447 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import express from 'express';
+import { config } from '../config.js';
+import { runWithLocaleLang, resolveLocale, t, tp, countLabel, translateKnownErrorMessage, setDefaultLocale } from '../i18n.js';
+import { ApiErrorCode, apiFail } from '../api-errors.js';
+import { requireAdminWeb, requireAdminApi } from '../middleware/auth.js';
+import { getCachedPageData, clearPageDataCache } from '../services/cache.js';
+import { invalidateAllRecommendations } from '../services/recommendations.js';
+import { verifySmtpConnection } from '../services/email.js';
+import {
+  logSystemEvent, getSystemEventCategories, parseSystemEventsFilters,
+  getRecentSystemEvents, retainRecentSystemEvents, clearSystemEventsTable, subscribeSystemEvents
+} from '../services/system-events.js';
+import { getRecentRuntimeLogs, subscribeRuntimeLogs, getRuntimeLogFilePath } from '../services/runtime-logs.js';
+import { restartScanScheduler, getSchedulerIntervalHours, getScheduleConfig, getNextRunAt } from '../services/scheduler.js';
+import {
+  getUpdateState, isUpdateTimedOut, readUpdateLog, appendUpdateLog,
+  beginUpdate, endUpdate, runUpdateFromZip
+} from '../services/self-update.js';
+import {
+  setSetting, getSetting, encryptValue, decryptValue, getSources, getSourceById,
+  addSource, updateSource, deleteSourceProgressive, forceDetachSourceRowUnsafe,
+  getSmtpSettings, setSmtpSettings, getTelegramSettings, setTelegramSettings, resolveTelegramTokenForAdmin, hasAdminUser, listUsers, countAdminUsers,
+  getUserByUsername, upsertUser, updateUser, deleteUser, blockUser, unblockUser,
+  db, getDistinctLanguages, getDistinctGenres, rebuildActiveBooksView, refreshCatalogBookCounts,
+  getSuppressedBooks, unsuppressBook, unsuppressAll, getScheduleLog,
+  getVisitStats, listRecentVisitors
+} from '../db.js';
+import { renderAdminStats as renderVisitStatsPage } from '../templates/admin.js';
+import {
+  getBookById, getIndexStatus, getConfiguredInpxFile, setConfiguredInpxFile,
+  getSourceRoot, getAuthorFlibustaSourceId, startBackgroundIndexing, startSourceIndexing,
+  requestIndexPause, requestIndexResume, requestIndexStop,
+  splitAuthorValues, getDuplicateGroups, softDeleteBook, autoCleanDuplicates,
+  previewAutoClean, markLibraryDedupProjectionStale, invalidateDuplicatesCache
+} from '../inpx.js';
+import {
+  detectFlibustaSidecarLayout, resolveLibraryArchiveRelPath, resolveSidecarArchivePath,
+  coverPrimaryKeysForBook, flibustaAuthorKeyCandidates,
+  readFlibustaAuthorPortraitBuffer, readFlibustaBookReviewHtml,
+  readFlibustaAuthorPortraitForAuthorName, readFlibustaAuthorBioHtml,
+  listFlibustaIllustrationsForBook, refreshFlibustaSidecarForSource
+} from '../flibusta-sidecar.js';
+import { clearArchiveReadCaches } from '../archives.js';
+import {
+  SYSTEM_EVENTS_MAX_COUNT, SYSTEM_EVENTS_RETAIN_COUNT, SAFE_ADMIN_REDIRECTS
+} from '../constants.js';
+
+// Self-update состояние и логика вынесены в services/self-update.js.
+// i18n-ключи ниже используются при форматировании пользовательского лога апдейта.
+
+/**
+ * @param {import('express').Express} app
+ * @param {object} deps - local server.js state/helpers
+ * @param {object} deps.operationsState
+ * @param {Function} deps.getOperationsSnapshot
+ * @param {Function} deps.getServiceValidation
+ * @param {Function} deps.getCachedStats
+ * @param {Function} deps.clearBookDetailsCache
+ * @param {Function} deps.getDetailsFull
+ * @param {Function} deps.buildPublicSettingsExport
+ * @param {Function} deps.runRepairMetadata
+ * @param {Function} deps.bookFlibustaSidecarEffective
+ * @param {Function} deps.gracefulExit
+ * @param {Function} deps.setAllowAnonymousDownload
+ * @param {Function} deps.setSiteName
+ * @param {object} deps.templates - render functions
+ */
+export function registerAdminRoutes(app, deps) {
+  const {
+    operationsState,
+    getOperationsSnapshot,
+    getServiceValidation,
+    getCachedStats,
+    clearBookDetailsCache,
+    getDetailsFull,
+    buildPublicSettingsExport,
+    runRepairMetadata,
+    bookFlibustaSidecarEffective,
+    gracefulExit,
+    setAllowAnonymousDownload,
+    setSiteName,
+    restartTelegramBot,
+    isTelegramBotRunning,
+    templates: {
+      renderOperations, renderAdminUsers, renderAdminUpdate, renderAdminSmtp,
+      renderAdminTelegram, renderAdminEvents, renderAdminSources, renderAdminDuplicates, renderAdminContent,
+      renderAdminStats
+    }
+  } = deps;
+
+  // --- Settings (web form POSTs) ---
+
+  app.post('/admin/settings/registration', requireAdminWeb, (req, res) => {
+    try {
+      const enabled = req.body.enabled === '1';
+      setSetting('allow_registration', enabled ? '1' : '0');
+      logSystemEvent('info', 'admin', enabled ? 'registration enabled' : 'registration disabled', { admin: req.user.username });
+      res.redirect('/admin/users');
+    } catch (error) {
+      res.redirect('/admin/users?flash=' + encodeURIComponent(translateKnownErrorMessage(error.message)));
+    }
+  });
+
+  app.post('/admin/settings/anonymous-access', requireAdminWeb, (req, res) => {
+    try {
+      const last = (v) => Array.isArray(v) ? v[v.length - 1] : v;
+      const browse = last(req.body.allow_anonymous_browse) === '1' ? '1' : '0';
+      const download = last(req.body.allow_anonymous_download) === '1' ? '1' : '0';
+      const opds = last(req.body.allow_anonymous_opds) === '1' ? '1' : '0';
+      setSetting('allow_anonymous_browse', browse);
+      setSetting('allow_anonymous_download', download);
+      setSetting('allow_anonymous_opds', opds);
+      setAllowAnonymousDownload(download === '1');
+      clearPageDataCache();
+      logSystemEvent('info', 'admin', 'anonymous access settings updated', { admin: req.user.username, browse, download, opds });
+      res.redirect('/admin/users?flash=' + encodeURIComponent(t('admin.flash.anonymousSaved')));
+    } catch (error) {
+      res.redirect('/admin/users?flash=' + encodeURIComponent(translateKnownErrorMessage(error.message)));
+    }
+  });
+
+  app.post('/admin/settings/recaptcha', requireAdminWeb, (req, res) => {
+    try {
+      setSetting('recaptcha_site_key', String(req.body.siteKey || '').trim());
+      const newSecretKey = String(req.body.secretKey || '').trim();
+      if (newSecretKey) {
+        setSetting('recaptcha_secret_key', encryptValue(newSecretKey));
+      }
+      logSystemEvent('info', 'admin', 'recaptcha settings updated', { admin: req.user.username });
+      res.redirect('/admin/users?recaptcha=saved');
+    } catch (error) {
+      res.redirect('/admin/users?flash=' + encodeURIComponent(translateKnownErrorMessage(error.message)));
+    }
+  });
+
+  /* Legacy: одиночное число часов. Оставлено для совместимости со старыми
+     закладками/скриптами — внутри переводим в новую модель (mode=interval). */
+  app.post('/admin/settings/scan-interval', requireAdminWeb, (req, res) => {
+    try {
+      const hours = Math.max(0, Math.min(8760, Math.floor(Number(req.body.hours) || 0)));
+      setSetting('scan_interval_hours', String(hours));
+      setSetting('scan_schedule_mode', hours > 0 ? 'interval' : 'off');
+      setSetting('scan_schedule_hours', String(hours));
+      restartScanScheduler();
+      logSystemEvent('info', 'admin', 'scan interval updated (legacy form)', { admin: req.user.username, hours });
+      res.redirect('/admin/sources?flash=' + encodeURIComponent(hours ? `Scan interval: ${hours}h` : 'Scan scheduler disabled'));
+    } catch (error) {
+      res.redirect('/admin/sources?flash=' + encodeURIComponent(translateKnownErrorMessage(error.message)));
+    }
+  });
+
+  /* Новая, богатая форма расписания: режимы off/interval/daily/weekly + full/incremental. */
+  app.post('/admin/settings/scan-schedule', requireAdminWeb, (req, res) => {
+    try {
+      const VALID_MODES = ['off', 'interval', 'daily', 'weekly'];
+      let mode = String(req.body.mode || '').toLowerCase().trim();
+      if (!VALID_MODES.includes(mode)) mode = 'off';
+
+      const hours = Math.max(0, Math.min(8760, Math.floor(Number(req.body.hours) || 0)));
+      const timeRaw = String(req.body.time || '').trim();
+      const time = /^([01]?\d|2[0-3]):([0-5]\d)$/.test(timeRaw) ? timeRaw : '';
+      /* DOW приходит как массив значений (или одиночное) от чекбоксов. */
+      const dowField = req.body.dow;
+      const dowArr = Array.isArray(dowField) ? dowField : (dowField ? [dowField] : []);
+      const dow = dowArr
+        .map((v) => Number(v))
+        .filter((n) => Number.isInteger(n) && n >= 0 && n <= 6)
+        .filter((n, i, a) => a.indexOf(n) === i)
+        .sort((a, b) => a - b)
+        .join(',');
+      const full = String(req.body.full || '') === '1';
+
+      /* Валидация согласованности: если параметры режима не заданы — переключаем в off,
+         чтобы не было «выбран daily без времени» и таймер встал на None. */
+      if (mode === 'interval' && hours <= 0) mode = 'off';
+      if ((mode === 'daily' || mode === 'weekly') && !time) mode = 'off';
+      if (mode === 'weekly' && !dow) mode = 'off';
+
+      setSetting('scan_schedule_mode', mode);
+      setSetting('scan_schedule_hours', String(hours));
+      setSetting('scan_schedule_time', time);
+      setSetting('scan_schedule_dow', dow);
+      setSetting('scan_schedule_full', full ? '1' : '0');
+      /* Сохраняем зеркало в legacy-ключе, чтобы getSchedulerIntervalHours() и
+         внешние интеграции продолжали отдавать осмысленное число. */
+      if (mode === 'interval') setSetting('scan_interval_hours', String(hours));
+      else if (mode === 'off') setSetting('scan_interval_hours', '0');
+
+      restartScanScheduler();
+      logSystemEvent('info', 'admin', 'scan schedule updated', {
+        admin: req.user.username, mode, hours, time, dow, full
+      });
+      res.redirect('/admin/sources?flash=' + encodeURIComponent(t('admin.schedule.flashSaved') || 'Schedule saved'));
+    } catch (error) {
+      res.redirect('/admin/sources?flash=' + encodeURIComponent(translateKnownErrorMessage(error.message)));
+    }
+  });
+
+  app.get('/api/admin/scan-schedule', requireAdminApi, (req, res) => {
+    const cfg = getScheduleConfig();
+    const nextRunAt = getNextRunAt();
+    res.json({
+      ok: true,
+      schedule: cfg,
+      nextRunAt,
+      log: getScheduleLog(10)
+    });
+  });
+
+  app.post('/admin/settings/covers', requireAdminWeb, (req, res) => {
+    try {
+      const width = Math.max(32, Math.min(1200, Math.floor(Number(req.body.width) || 220)));
+      const height = Math.max(32, Math.min(1600, Math.floor(Number(req.body.height) || 320)));
+      const quality = Math.max(1, Math.min(100, Math.floor(Number(req.body.quality) || 86)));
+      setSetting('cover_max_width', String(width));
+      setSetting('cover_max_height', String(height));
+      setSetting('cover_quality', String(quality));
+      logSystemEvent('info', 'admin', 'cover settings updated', { admin: req.user.username, width, height, quality });
+      res.redirect('/admin/sources?flash=' + encodeURIComponent(`Covers: ${width}\u00d7${height}, quality ${quality}`));
+    } catch (error) {
+      res.redirect('/admin/sources?flash=' + encodeURIComponent(translateKnownErrorMessage(error.message)));
+    }
+  });
+
+  // --- API Sources ---
+
+  app.get('/api/sources', requireAdminApi, (req, res) => {
+    res.json({ sources: getSources() });
+  });
+
+  app.post('/api/sources/probe', requireAdminApi, (req, res) => {
+    const probePath = String(req.body.path || '').trim();
+    if (!probePath) {
+      return res.json({ ok: false, code: ApiErrorCode.PROBE_PATH_REQUIRED, error: t('admin.probe.pathRequired') });
+    }
+    const resolvedPath = path.resolve(probePath);
+    try {
+      if (!fs.existsSync(resolvedPath)) return res.json({ ok: true, exists: false });
+      const stat = fs.statSync(resolvedPath);
+      if (stat.isFile() && resolvedPath.toLowerCase().endsWith('.inpx')) {
+        return res.json({ ok: true, exists: true, isFile: true, isInpx: true, inpxFiles: [path.basename(resolvedPath)] });
+      }
+      if (!stat.isDirectory()) {
+        return res.json({ ok: false, code: ApiErrorCode.PROBE_PATH_INVALID, error: t('admin.probe.pathInvalid') });
+      }
+      const entries = fs.readdirSync(resolvedPath);
+      const inpxNames = entries.filter((e) => e.toLowerCase().endsWith('.inpx'));
+      return res.json({ ok: true, exists: true, isFile: false, isInpx: false, inpxFiles: inpxNames.map((e) => path.join(resolvedPath, e)) });
+    } catch {
+      return res.json({ ok: false, code: ApiErrorCode.PROBE_PATH_UNREADABLE, error: t('admin.probe.pathUnreadable') });
+    }
+  });
+
+  // --- Sidecar diagnostics ---
+
+  app.get('/api/admin/sidecar/book/:id', requireAdminApi, async (req, res) => {
+    const id = String(req.params.id || '').trim();
+    if (!id) {
+      return apiFail(res, 400, ApiErrorCode.BOOK_NOT_FOUND, t('book.notFound'));
+    }
+    const book = getBookById(id);
+    if (!book) {
+      return apiFail(res, 404, ApiErrorCode.BOOK_NOT_FOUND, t('book.notFound'));
+    }
+    const root = getSourceRoot(book.sourceId);
+    const normalizedArchive = resolveLibraryArchiveRelPath(root, book.archiveName || '');
+    const hasLayout = detectFlibustaSidecarLayout(root);
+    const keys = coverPrimaryKeysForBook(book);
+    const effective = bookFlibustaSidecarEffective(book) === 1;
+    let cover = { ok: false, reason: 'not_checked' };
+    let review = { ok: false, reason: 'not_checked' };
+    let portrait = { ok: false, reason: 'no_primary_author' };
+    let bio = { ok: false, reason: 'no_primary_author' };
+    let illustrations = { count: 0, firstIndex: null };
+    try {
+      const details = await getDetailsFull(book);
+      cover = details?.cover?.data?.length
+        ? { ok: true, contentType: details.cover.contentType, bytes: details.cover.data.length }
+        : { ok: false, reason: 'cover_not_found' };
+    } catch (error) {
+      cover = { ok: false, reason: 'details_error', error: error.message };
+    }
+    try {
+      const html = await readFlibustaBookReviewHtml(book, root);
+      review = html && String(html).trim()
+        ? { ok: true, length: String(html).length }
+        : { ok: false, reason: 'review_not_found' };
+    } catch (error) {
+      review = { ok: false, reason: 'review_error', error: error.message };
+    }
+    const primaryAuthor = book.authorsList?.[0] || splitAuthorValues(book.authors || '')[0] || '';
+    if (primaryAuthor) {
+      try {
+        const pic = await readFlibustaAuthorPortraitForAuthorName(primaryAuthor, root);
+        portrait = pic?.data?.length
+          ? { ok: true, contentType: pic.contentType, bytes: pic.data.length }
+          : { ok: false, reason: 'portrait_not_found' };
+      } catch (error) {
+        portrait = { ok: false, reason: 'portrait_error', error: error.message };
+      }
+      try {
+        const html = await readFlibustaAuthorBioHtml(primaryAuthor, root, book.sourceId);
+        bio = html && String(html).trim()
+          ? { ok: true, length: String(html).length }
+          : { ok: false, reason: 'bio_not_found' };
+      } catch (error) {
+        bio = { ok: false, reason: 'bio_error', error: error.message };
+      }
+    }
+    try {
+      const list = await listFlibustaIllustrationsForBook(root, book);
+      illustrations = { count: list.length, firstIndex: list.length ? list[0].index : null };
+    } catch {
+      illustrations = { count: 0, firstIndex: null };
+    }
+    const coversArchive = resolveSidecarArchivePath(root, 'covers', normalizedArchive);
+    const imagesArchive = resolveSidecarArchivePath(root, 'images', normalizedArchive);
+    res.json({
+      ok: true,
+      source: { id: book.sourceId, root, detectedLayout: hasLayout, effectiveForBook: effective },
+      book: { id: book.id, archiveName: book.archiveName, normalizedArchive, fileName: book.fileName, libId: book.libId || '', coverKeys: keys },
+      sidecar: { coversArchive: coversArchive || '', imagesArchive: imagesArchive || '' },
+      media: { cover, review, portrait, bio, illustrations }
+    });
+  });
+
+  app.get('/api/admin/sidecar/author', requireAdminApi, async (req, res) => {
+    const name = String(req.query.name || '').trim();
+    if (!name) {
+      return apiFail(res, 400, ApiErrorCode.VALIDATION, 'name is required');
+    }
+    const sourceId = getAuthorFlibustaSourceId(name);
+    if (sourceId == null) {
+      return res.json({ ok: true, foundInCatalog: false, name });
+    }
+    const root = getSourceRoot(sourceId);
+    const keys = flibustaAuthorKeyCandidates(name);
+    let portrait = { ok: false, reason: 'not_found' };
+    let bio = { ok: false, reason: 'not_found' };
+    for (const key of keys) {
+      try {
+        const pic = await readFlibustaAuthorPortraitBuffer(key, root);
+        if (pic?.data?.length) {
+          portrait = { ok: true, key, contentType: pic.contentType, bytes: pic.data.length };
+          break;
+        }
+      } catch { /* continue */ }
+    }
+    try {
+      const html = await readFlibustaAuthorBioHtml(name, root, sourceId);
+      bio = html && String(html).trim()
+        ? { ok: true, length: String(html).length }
+        : { ok: false, reason: 'bio_not_found' };
+    } catch (error) {
+      bio = { ok: false, reason: 'bio_error', error: error.message };
+    }
+    res.json({
+      ok: true, foundInCatalog: true, name, sourceId, root,
+      detectedLayout: detectFlibustaSidecarLayout(root), md5Keys: keys, portrait, bio
+    });
+  });
+
+  // --- Monitoring / Operations ---
+
+  app.get('/monitoring/snapshot', requireAdminApi, (req, res) => {
+    const indexStatus = getIndexStatus();
+    const validation = getServiceValidation();
+    const ready = {
+      ok: !indexStatus.error && validation.ok,
+      indexing: indexStatus.active,
+      indexedAt: indexStatus.indexedAt,
+      error: indexStatus.error || '',
+      validation
+    };
+    res.json({
+      health: { ok: true, service: 'inpx-library', time: new Date().toISOString() },
+      ready, indexStatus, operations: getOperationsSnapshot(), events: getRecentSystemEvents()
+    });
+  });
+
+  app.get('/api/operations', requireAdminApi, (req, res) => {
+    res.json({
+      indexStatus: getIndexStatus(),
+      operations: getOperationsSnapshot(),
+      events: getRecentSystemEvents()
+    });
+  });
+
+  // --- System Events ---
+
+  app.get('/api/admin/system-events', requireAdminApi, (req, res) => {
+    const filters = parseSystemEventsFilters(req.query);
+    const result = getRecentSystemEvents({
+      page: 1, pageSize: SYSTEM_EVENTS_MAX_COUNT,
+      level: filters.level, category: filters.category
+    });
+    res.json({ ok: true, events: result.items, total: result.total });
+  });
+
+  app.get('/api/admin/system-events/stream', requireAdminApi, (req, res) => {
+    const filters = parseSystemEventsFilters(req.query);
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    if (typeof res.flushHeaders === 'function') res.flushHeaders();
+    const initial = getRecentSystemEvents({
+      page: 1, pageSize: SYSTEM_EVENTS_MAX_COUNT,
+      level: filters.level, category: filters.category
+    });
+
+    let unsubscribe = null;
+    let heartbeat = null;
+    let closed = false;
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      if (heartbeat !== null) clearInterval(heartbeat);
+      if (unsubscribe !== null) unsubscribe();
+    };
+
+    res.on('error', cleanup);
+    req.on('close', cleanup);
+
+    try {
+      res.write(`data: ${JSON.stringify({ type: 'snapshot', events: initial.items, total: initial.total })}\n\n`);
+    } catch { cleanup(); return; }
+
+    unsubscribe = subscribeSystemEvents((event) => {
+      if (filters.level && event.level !== filters.level) return;
+      if (filters.category && event.category !== filters.category) return;
+      try {
+        res.write(`data: ${JSON.stringify({ type: 'event', event })}\n\n`);
+      } catch { cleanup(); }
+    });
+    heartbeat = setInterval(() => {
+      try { res.write(': ping\n\n'); } catch { cleanup(); }
+    }, 15000);
+  });
+
+  // --- Runtime Logs ---
+
+  app.get('/api/admin/runtime-logs', requireAdminApi, (req, res) => {
+    const limit = Math.max(50, Math.min(5000, Math.floor(Number(req.query.limit) || 500)));
+    res.json({ ok: true, logs: getRecentRuntimeLogs(limit) });
+  });
+
+  app.get('/api/admin/runtime-logs/stream', requireAdminApi, (req, res) => {
+    const limit = Math.max(50, Math.min(5000, Math.floor(Number(req.query.limit) || 500)));
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    if (typeof res.flushHeaders === 'function') res.flushHeaders();
+
+    let unsubscribe = null;
+    let heartbeat = null;
+    let closed = false;
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      if (heartbeat !== null) clearInterval(heartbeat);
+      if (unsubscribe !== null) unsubscribe();
+    };
+
+    res.on('error', cleanup);
+    req.on('close', cleanup);
+
+    try {
+      res.write(`data: ${JSON.stringify({ type: 'snapshot', logs: getRecentRuntimeLogs(limit) })}\n\n`);
+    } catch { cleanup(); return; }
+
+    unsubscribe = subscribeRuntimeLogs((entry) => {
+      try {
+        res.write(`data: ${JSON.stringify({ type: 'log', entry })}\n\n`);
+      } catch { cleanup(); }
+    });
+    heartbeat = setInterval(() => {
+      try { res.write(': ping\n\n'); } catch { cleanup(); }
+    }, 15000);
+  });
+
+  app.get('/api/admin/runtime-logs/download', requireAdminApi, (req, res) => {
+    try {
+      const logPath = getRuntimeLogFilePath();
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const fileName = `runtime-logs-${stamp}.log`;
+      if (!fs.existsSync(logPath)) {
+        const lines = getRecentRuntimeLogs(2000)
+          .map((item) => {
+            let line = `[${item.createdAt}]${item.createdAtIso ? ` (${item.createdAtIso})` : ''} ${String(item.level || '').toUpperCase()} [${item.source}]${item.pid != null ? ` pid=${item.pid}` : ''}${item.hostname ? ` host=${item.hostname}` : ''} ${item.message}`;
+            if (item.meta && typeof item.meta === 'object') {
+              try { line += ` | ${JSON.stringify(item.meta)}`; } catch { line += ' | [meta]'; }
+            }
+            return line;
+          })
+          .join('\n');
+        res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+        res.type('text/plain; charset=utf-8');
+        return res.send(`${lines}\n`);
+      }
+      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+      res.type('text/plain; charset=utf-8');
+      const logStream = fs.createReadStream(logPath);
+      logStream.on('error', (err) => { logStream.destroy(); if (!res.headersSent) res.status(500).end(); });
+      res.on('close', () => { if (!res.writableFinished) logStream.destroy(); });
+      logStream.pipe(res);
+    } catch (error) {
+      return apiFail(res, 500, ApiErrorCode.INTERNAL, `Failed to export logs: ${error.message}`);
+    }
+  });
+
+  // --- Admin pages ---
+
+  app.get('/admin', requireAdminWeb, (req, res) => {
+    const stats = getCachedStats();
+    res.send(renderOperations({
+      user: req.user, stats, indexStatus: getIndexStatus(),
+      operations: getOperationsSnapshot(), flash: String(req.query.flash || ''),
+      siteName: getSetting('site_name') || '', homeSubtitle: getSetting('home_subtitle') || '',
+      defaultLocale: getSetting('default_locale') || 'auto',
+      csrfToken: req.csrfToken || ''
+    }));
+  });
+
+  app.get('/admin/users', requireAdminWeb, (req, res) => {
+    const stats = getCachedStats();
+    res.send(renderAdminUsers({
+      user: req.user, stats, indexStatus: getIndexStatus(),
+      users: listUsers(), flash: String(req.query.flash || ''),
+      adminCount: countAdminUsers(),
+      registrationEnabled: getSetting('allow_registration') === '1',
+      recaptchaSiteKey: getSetting('recaptcha_site_key'),
+      recaptchaSecretKey: decryptValue(getSetting('recaptcha_secret_key')),
+      allowAnonymousBrowse: getSetting('allow_anonymous_browse') === '1',
+      allowAnonymousDownload: getSetting('allow_anonymous_download') === '1',
+      allowAnonymousOpds: getSetting('allow_anonymous_opds') === '1',
+      csrfToken: req.csrfToken || ''
+    }));
+  });
+
+  app.get('/admin/update', requireAdminWeb, (req, res) => {
+    res.send(renderAdminUpdate({
+      user: req.user, stats: getCachedStats(), indexStatus: getIndexStatus(),
+      operations: getOperationsSnapshot(), csrfToken: req.csrfToken || ''
+    }));
+  });
+
+  app.get('/admin/smtp', requireAdminWeb, (req, res) => {
+    res.send(renderAdminSmtp({
+      user: req.user, stats: getCachedStats(), indexStatus: getIndexStatus(),
+      smtp: getSmtpSettings(), flash: String(req.query.flash || ''),
+      csrfToken: req.csrfToken || ''
+    }));
+  });
+
+  app.post('/admin/smtp', requireAdminWeb, async (req, res) => {
+    const { host, port, secure, user, pass, from, test } = req.body;
+    const settings = { host, port: Number(port) || 587, secure: secure === '1', user, pass, from };
+    if (test) {
+      setSmtpSettings(settings);
+      try {
+        await verifySmtpConnection();
+        return res.redirect('/admin/smtp?flash=' + encodeURIComponent(t('admin.smtp.flashOk')));
+      } catch (err) {
+        return res.redirect('/admin/smtp?flash=' + encodeURIComponent(tp('admin.smtp.flashErr', { message: err.message })));
+      }
+    }
+    setSmtpSettings(settings);
+    res.redirect('/admin/smtp?flash=' + encodeURIComponent(t('admin.smtp.flashSaved')));
+  });
+
+  app.get('/admin/telegram', requireAdminWeb, (req, res) => {
+    res.send(renderAdminTelegram({
+      user: req.user, stats: getCachedStats(), indexStatus: getIndexStatus(),
+      tg: getTelegramSettings(), botRunning: isTelegramBotRunning(),
+      flash: String(req.query.flash || ''), csrfToken: req.csrfToken || ''
+    }));
+  });
+
+  app.post('/admin/telegram', requireAdminWeb, async (req, res) => {
+    const rawToken = String(req.body.token ?? '').trim();
+    const allowedUsers = String(req.body.allowedUsers ?? '').trim();
+    const welcomeMessage = String(req.body.welcomeMessage ?? '').trim().slice(0, 4096);
+    const profileDescription = String(req.body.profileDescription ?? '').trim().slice(0, 512);
+    const profileShortDescription = String(req.body.profileShortDescription ?? '').trim().slice(0, 120);
+    const enabled = req.body.enabled === '1';
+    const isTest = req.body.test === '1';
+
+    const token = resolveTelegramTokenForAdmin(rawToken);
+
+    if (isTest) {
+      if (!token) {
+        return res.redirect('/admin/telegram?flash=' + encodeURIComponent(t('admin.telegram.flashNoToken')));
+      }
+      try {
+        const resp = await fetch(`https://api.telegram.org/bot${token}/getMe`);
+        const data = await resp.json();
+        if (!data.ok) throw new Error(data.description || 'Telegram API error');
+        const username = data.result?.username ?? '?';
+        return res.redirect('/admin/telegram?flash=' + encodeURIComponent(tp('admin.telegram.flashTestOk', { username })));
+      } catch (err) {
+        return res.redirect('/admin/telegram?flash=' + encodeURIComponent(tp('admin.telegram.flashTestErr', { message: err.message })));
+      }
+    }
+
+    setTelegramSettings({
+      ...(rawToken ? { token: rawToken } : {}),
+      allowedUsers,
+      welcomeMessage,
+      profileDescription,
+      profileShortDescription,
+      enabled,
+    });
+    restartTelegramBot().catch((err) => {
+      logSystemEvent('warn', 'telegram-bot', 'ошибка перезапуска из админки', { error: err.message });
+    });
+    res.redirect('/admin/telegram?flash=' + encodeURIComponent(t('admin.telegram.flashSaved')));
+  });
+
+  app.get('/admin/stats', requireAdminWeb, (req, res) => {
+    const stats = getCachedStats();
+    res.send(renderVisitStatsPage({
+      user: req.user, stats, indexStatus: getIndexStatus(),
+      csrfToken: req.csrfToken || '', flash: String(req.query.flash || '')
+    }));
+  });
+
+  app.get('/api/admin/stats/visits', requireAdminApi, (req, res) => {
+    const period = String(req.query.period || 'month');
+    res.json({ ok: true, stats: getVisitStats(period) });
+  });
+
+  app.get('/api/admin/stats/visits/visitors', requireAdminApi, (req, res) => {
+    const period = String(req.query.period || 'month');
+    const kind = String(req.query.kind || 'human');
+    const visitors = listRecentVisitors({ period, kind, limit: req.query.limit });
+    res.json({ ok: true, visitors });
+  });
+
+  app.get('/admin/events', requireAdminWeb, (req, res) => {
+    const stats = getCachedStats();
+    const filters = parseSystemEventsFilters(req.query);
+    const result = getRecentSystemEvents({
+      page: 1, pageSize: SYSTEM_EVENTS_MAX_COUNT,
+      level: filters.level, category: filters.category
+    });
+    res.send(renderAdminEvents({
+      user: req.user, stats, indexStatus: getIndexStatus(),
+      events: result.items, total: result.total,
+      categories: getSystemEventCategories(), filters,
+      retainCount: SYSTEM_EVENTS_RETAIN_COUNT, maxCount: SYSTEM_EVENTS_MAX_COUNT,
+      flash: String(req.query.flash || ''), csrfToken: req.csrfToken || ''
+    }));
+  });
+
+  app.post('/admin/settings/site-name', requireAdminWeb, (req, res) => {
+    try {
+      const name = String(req.body.siteName || '').trim();
+      setSetting('site_name', name);
+      setSiteName(name);
+      const subtitle = String(req.body.homeSubtitle ?? '').trim();
+      setSetting('home_subtitle', subtitle);
+      /* Язык интерфейса по умолчанию для гостей без Accept-Language / lang-cookie.
+         Принимает 'ru' | 'en' | 'auto'. Применяется в i18n.resolveLocale —
+         критично для OPDS-клиентов вроде KOReader, которые не шлют Accept-Language. */
+      const localeRaw = String(req.body.defaultLocale || '').toLowerCase().trim();
+      const locale = (localeRaw === 'ru' || localeRaw === 'en') ? localeRaw : 'auto';
+      setSetting('default_locale', locale);
+      setDefaultLocale(locale);
+      clearPageDataCache();
+      logSystemEvent('info', 'settings', 'site settings updated', { actor: req.user.username, siteName: name || '(default)', homeSubtitle: subtitle || '(default)', defaultLocale: locale });
+      res.redirect('/admin?flash=' + encodeURIComponent(t('admin.flash.siteNameUpdated')));
+    } catch (error) {
+      res.redirect('/admin?flash=' + encodeURIComponent(translateKnownErrorMessage(error.message)));
+    }
+  });
+
+  app.post('/admin/settings/inpx', requireAdminWeb, (req, res) => {
+    const rawRedirectTo = String(req.body.redirectTo || '/admin');
+    const redirectTo = SAFE_ADMIN_REDIRECTS.has(rawRedirectTo) ? rawRedirectTo : '/admin';
+    try {
+      const inpxFile = String(req.body.inpxFile || '').trim();
+      const savedPath = setConfiguredInpxFile(inpxFile);
+      clearPageDataCache();
+      logSystemEvent('info', 'settings', 'inpx file updated', { actor: req.user.username, inpxFile: savedPath });
+      res.redirect(`${redirectTo}?flash=` + encodeURIComponent(tp('admin.flash.inpxPathUpdated', { path: savedPath })));
+    } catch (error) {
+      res.redirect(`${redirectTo}?flash=` + encodeURIComponent(translateKnownErrorMessage(error.message)));
+    }
+  });
+
+  app.get('/admin/sources', requireAdminWeb, (req, res) => {
+    const stats = getCachedStats();
+    const sources = getSources();
+    res.send(renderAdminSources({
+      user: req.user, stats, indexStatus: getIndexStatus(), sources,
+      flash: String(req.query.flash || ''), csrfToken: req.csrfToken || '',
+      scanIntervalHours: getSchedulerIntervalHours(),
+      scanSchedule: getScheduleConfig(),
+      scanScheduleNextRunAt: getNextRunAt(),
+      scanScheduleLog: getScheduleLog(10),
+      coverWidth: Number(getSetting('cover_max_width')) || config.coverMaxWidth,
+      coverHeight: Number(getSetting('cover_max_height')) || config.coverMaxHeight,
+      coverQuality: Number(getSetting('cover_quality')) || config.coverQuality
+    }));
+  });
+
+  app.post('/admin/sources/add', requireAdminWeb, (req, res) => {
+    const isJson = req.headers.accept?.includes('application/json');
+    try {
+      const name = String(req.body.name || '').trim();
+      const type = req.body.type === 'inpx' ? 'inpx' : 'folder';
+      const sourcePath = String(req.body.path || '').trim();
+      if (!name || !sourcePath) {
+        if (isJson) return apiFail(res, 400, ApiErrorCode.ADMIN_SOURCE_NAME_PATH, t('admin.sources.errorNamePath'));
+        return res.redirect('/admin/sources?flash=' + encodeURIComponent(t('admin.sources.errorNamePath')));
+      }
+      const source = addSource({ name, type, path: sourcePath });
+      clearPageDataCache();
+      markLibraryDedupProjectionStale();
+      logSystemEvent('info', 'settings', 'source added', { actor: req.user.username, source: source.name, type, path: sourcePath });
+      if (isJson) return res.json({ ok: true, source });
+      res.redirect('/admin/sources?flash=' + encodeURIComponent(tp('admin.sources.flashAdded', { name: source.name })));
+    } catch (error) {
+      if (isJson) return apiFail(res, 500, ApiErrorCode.INTERNAL, translateKnownErrorMessage(error.message));
+      res.redirect('/admin/sources?flash=' + encodeURIComponent(translateKnownErrorMessage(error.message)));
+    }
+  });
+
+  app.post('/admin/sources/:id/update', requireAdminWeb, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const name = req.body.name !== undefined ? String(req.body.name).trim() : undefined;
+      const enabled = req.body.enabled !== undefined ? req.body.enabled === '1' : undefined;
+      updateSource(id, { name, enabled });
+      if (enabled !== undefined) {
+        await refreshCatalogBookCounts();
+      }
+      clearArchiveReadCaches();
+      clearPageDataCache();
+      markLibraryDedupProjectionStale();
+      logSystemEvent('info', 'settings', 'source updated', { actor: req.user.username, sourceId: id });
+      res.redirect('/admin/sources?flash=' + encodeURIComponent(t('admin.sources.flashUpdated')));
+    } catch (error) {
+      res.redirect('/admin/sources?flash=' + encodeURIComponent(translateKnownErrorMessage(error.message)));
+    }
+  });
+
+  app.post('/api/admin/sources/:id/edit', requireAdminApi, (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const name = req.body.name !== undefined ? String(req.body.name).trim() : undefined;
+      const sourcePath = req.body.path !== undefined ? String(req.body.path).trim() : undefined;
+      if (name === '' || sourcePath === '') {
+        return apiFail(res, 400, ApiErrorCode.PROBE_PATH_REQUIRED, t('admin.probe.pathRequired'));
+      }
+      if (sourcePath) {
+        const resolvedPath = path.resolve(sourcePath);
+        if (!fs.existsSync(resolvedPath)) {
+          return res.status(400).json({ ok: false, error: t('admin.probe.pathMissing') });
+        }
+      }
+      const source = updateSource(id, { name, path: sourcePath });
+      clearArchiveReadCaches();
+      clearPageDataCache();
+      logSystemEvent('info', 'settings', 'source edited', { actor: req.user?.username || 'admin', sourceId: id });
+      res.json({ ok: true, source });
+    } catch (error) {
+      return apiFail(res, 500, ApiErrorCode.INTERNAL, translateKnownErrorMessage(error.message));
+    }
+  });
+
+  app.get('/api/admin/sources/:id/check-path', requireAdminApi, (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const source = getSourceById(id);
+      if (!source) {
+        return apiFail(res, 404, ApiErrorCode.ADMIN_SOURCE_NOT_FOUND, t('admin.sources.notFound'));
+      }
+      const resolvedPath = path.resolve(source.path);
+      let exists = false;
+      let isDirectory = false;
+      let isFile = false;
+      let fileCount = 0;
+      try {
+        if (fs.existsSync(resolvedPath)) {
+          const stat = fs.statSync(resolvedPath);
+          exists = true;
+          isDirectory = stat.isDirectory();
+          isFile = stat.isFile();
+          if (isDirectory) {
+            fileCount = fs.readdirSync(resolvedPath).length;
+          }
+        }
+      } catch {
+        /* ignore */
+      }
+      res.json({ ok: true, exists, isDirectory, isFile, fileCount, path: resolvedPath });
+    } catch (error) {
+      return apiFail(res, 500, ApiErrorCode.INTERNAL, translateKnownErrorMessage(error.message));
+    }
+  });
+
+  app.post('/api/admin/sources/:id/delete', requireAdminApi, async (req, res) => {
+    const id = Number(req.params.id);
+    try {
+      const status = getIndexStatus();
+      if (status.active) {
+        return res.status(409).json({ ok: false, error: t('admin.sources.deleteBlockedDuringIndexing') });
+      }
+      if (operationsState.sidecarRunning) {
+        return res.status(409).json({ ok: false, error: 'Sidecar rebuild is in progress' });
+      }
+      const source = getSourceById(id);
+      if (!source) {
+        return res.status(404).json({ ok: false, error: t('admin.sources.notFound') });
+      }
+      if (operationsState.sourceDeleteRunning) {
+        return res.status(409).json({ ok: false, error: t('admin.sources.deleteInProgress') });
+      }
+      operationsState.sourceDeleteRunning = true;
+      operationsState.sourceDeleteProgress = { deleted: 0, total: 0, stage: 'prepare', sourceId: id, sourceName: source.name };
+      operationsState.lastSourceDeleteRequestedAt = new Date().toISOString();
+      logSystemEvent('info', 'settings', 'source delete started', { actor: req.user.username, source: source.name, sourceId: id });
+      res.json({ ok: true, started: true, sourceId: id, sourceName: source.name });
+
+      // Run deletion in background after sending response
+      try {
+        await deleteSourceProgressive(id, {
+          deleteSourceRow: true,
+          onProgress(p) { operationsState.sourceDeleteProgress = { ...p, sourceId: id, sourceName: source.name }; }
+        });
+        logSystemEvent('info', 'settings', 'source deleted', { actor: req.user.username, source: source.name, sourceId: id, mode: 'inline' });
+      } catch (error) {
+        const message = String(error?.message || error);
+        if (/database disk image is malformed|SQLITE_CORRUPT|malformed/i.test(message)) {
+          const detached = forceDetachSourceRowUnsafe(id);
+          if (detached > 0) {
+            logSystemEvent('warn', 'settings', 'source detached after delete failure', {
+              actor: req.user.username, source: source.name, sourceId: id,
+              mode: 'detach-only-inline', reason: message
+            });
+          } else {
+            logSystemEvent('error', 'settings', 'source delete failed', { actor: req.user.username, source: source.name, error: message });
+          }
+        } else {
+          logSystemEvent('error', 'settings', 'source delete failed', { actor: req.user.username, source: source.name, error: message });
+        }
+      } finally {
+        operationsState.sourceDeleteRunning = false;
+        clearArchiveReadCaches();
+        invalidateDuplicatesCache();
+        invalidateAllRecommendations();
+        clearPageDataCache();
+        markLibraryDedupProjectionStale();
+      }
+    } catch (error) {
+      operationsState.sourceDeleteRunning = false;
+      return res.status(500).json({ ok: false, error: error.message });
+    }
+  });
+
+  app.get('/api/admin/sources/delete-progress', requireAdminApi, (req, res) => {
+    if (!operationsState.sourceDeleteRunning) {
+      return res.json({ running: false, stage: 'done' });
+    }
+    const p = operationsState.sourceDeleteProgress || {};
+    res.json({
+      running: true,
+      deleted: p.deleted || 0,
+      total: p.total || 0,
+      stage: p.stage || 'prepare',
+      sourceName: p.sourceName || '',
+      ftsDone: p.ftsDone || 0,
+      ftsTotal: p.ftsTotal || 0
+    });
+  });
+
+  app.post('/admin/sources/:id/reindex', requireAdminWeb, (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const source = getSourceById(id);
+      if (!source) {
+        if (req.headers.accept?.includes('application/json')) {
+          return apiFail(res, 404, ApiErrorCode.ADMIN_SOURCE_NOT_FOUND, t('admin.sources.notFound'));
+        }
+        return res.redirect('/admin/sources?flash=' + encodeURIComponent(t('admin.sources.notFound')));
+      }
+      if (operationsState.sourceDeleteRunning) {
+        return res.redirect('/admin/sources?flash=' + encodeURIComponent(t('admin.sources.deleteInProgress')));
+      }
+      if (operationsState.sidecarRunning) {
+        return res.redirect('/admin/sources?flash=' + encodeURIComponent('Sidecar rebuild is in progress'));
+      }
+      const force = req.body.mode === 'full';
+      const started = startSourceIndexing(id, force);
+      if (!started) {
+        return res.redirect('/admin/sources?flash=' + encodeURIComponent(t('admin.reindexAlreadyRunning')));
+      }
+      clearPageDataCache();
+      logSystemEvent('info', 'operations', `source reindex started (${force ? 'full' : 'incremental'})`, { actor: req.user.username, source: source.name });
+      if (req.headers.accept?.includes('application/json')) return res.json({ ok: true, sourceId: id, mode: force ? 'full' : 'incremental' });
+      res.redirect('/admin/sources?flash=' + encodeURIComponent(tp('admin.sources.flashReindex', { name: source.name })));
+    } catch (error) {
+      if (req.headers.accept?.includes('application/json')) {
+        return apiFail(res, 500, ApiErrorCode.INTERNAL, translateKnownErrorMessage(error.message));
+      }
+      res.redirect('/admin/sources?flash=' + encodeURIComponent(translateKnownErrorMessage(error.message)));
+    }
+  });
+
+  // --- User management ---
+
+  app.post('/admin/users/create', requireAdminWeb, (req, res) => {
+    try {
+      const username = String(req.body.username || '').trim();
+      const password = String(req.body.password || '');
+      const role = req.body.role === 'admin' ? 'admin' : 'user';
+      if (!username || !password) {
+        return res.redirect('/admin/users?flash=' + encodeURIComponent(t('admin.users.flashNeedCredentials')));
+      }
+      if (getUserByUsername(username)) {
+        return res.redirect('/admin/users?flash=' + encodeURIComponent(tp('admin.users.flashExists', { username })));
+      }
+      upsertUser({ username, password, role });
+      logSystemEvent('info', 'auth', 'user created', { actor: req.user.username, username, role });
+      res.redirect('/admin/users?flash=' + encodeURIComponent(tp('admin.users.flashSaved', { username })));
+    } catch (error) {
+      res.redirect('/admin/users?flash=' + encodeURIComponent(translateKnownErrorMessage(error.message)));
+    }
+  });
+
+  app.post('/admin/users/update', requireAdminWeb, (req, res) => {
+    try {
+      const username = String(req.body.username || '').trim();
+      const password = String(req.body.password || '');
+      const role = req.body.role === 'admin' ? 'admin' : 'user';
+      if (!username) {
+        return res.redirect('/admin/users?flash=' + encodeURIComponent(t('admin.users.flashUpdateMissing')));
+      }
+      updateUser({ username, password, role });
+      logSystemEvent('info', 'auth', 'user updated', { actor: req.user.username, username, role, passwordChanged: Boolean(password) });
+      res.redirect('/admin/users?flash=' + encodeURIComponent(tp('admin.users.flashUpdated', { username })));
+    } catch (error) {
+      res.redirect('/admin/users?flash=' + encodeURIComponent(translateKnownErrorMessage(error.message)));
+    }
+  });
+
+  app.post('/admin/users/delete', requireAdminWeb, (req, res) => {
+    try {
+      const username = String(req.body.username || '').trim();
+      if (!username) {
+        return res.redirect('/admin/users?flash=' + encodeURIComponent(t('admin.users.flashDeleteMissing')));
+      }
+      if (username === req.user.username) {
+        return res.redirect('/admin/users?flash=' + encodeURIComponent(t('admin.users.flashCannotDeleteSelf')));
+      }
+      deleteUser(username);
+      logSystemEvent('info', 'auth', 'user deleted', { actor: req.user.username, username });
+      res.redirect('/admin/users?flash=' + encodeURIComponent(tp('admin.users.flashDeleted', { username })));
+    } catch (error) {
+      res.redirect('/admin/users?flash=' + encodeURIComponent(translateKnownErrorMessage(error.message)));
+    }
+  });
+
+  app.post('/admin/users/block', requireAdminWeb, (req, res) => {
+    try {
+      const username = String(req.body.username || '').trim();
+      const action = String(req.body.action || '');
+      if (!username) {
+        return res.redirect('/admin/users?flash=' + encodeURIComponent(t('admin.users.flashBlockMissing')));
+      }
+      if (username === req.user.username) {
+        return res.redirect('/admin/users?flash=' + encodeURIComponent(t('admin.users.flashCannotBlockSelf')));
+      }
+      if (action === 'unblock') {
+        unblockUser(username);
+        logSystemEvent('info', 'admin', 'user unblocked', { actor: req.user.username, username });
+        res.redirect('/admin/users?flash=' + encodeURIComponent(tp('admin.users.flashUnblocked', { username })));
+      } else {
+        blockUser(username);
+        logSystemEvent('info', 'admin', 'user blocked', { actor: req.user.username, username });
+        res.redirect('/admin/users?flash=' + encodeURIComponent(tp('admin.users.flashBlocked', { username })));
+      }
+    } catch (error) {
+      res.redirect('/admin/users?flash=' + encodeURIComponent(translateKnownErrorMessage(error.message)));
+    }
+  });
+
+  // --- Operations API ---
+
+  app.get('/api/operations/backup', requireAdminApi, async (req, res, next) => {
+    try {
+      const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const fileName = `library-backup-${timestamp}.db`;
+      const backupPath = path.join(config.dataDir, fileName);
+      await db.backup(backupPath);
+      logSystemEvent('info', 'operations', 'database backup exported', { user: req.user.username, fileName });
+      const stat = fs.statSync(backupPath);
+      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+      res.setHeader('Content-Length', stat.size);
+      res.type('application/octet-stream');
+      const stream = fs.createReadStream(backupPath);
+      const cleanup = () => fs.unlink(backupPath, () => {});
+      stream.on('end', cleanup);
+      stream.on('error', (err) => { stream.destroy(); cleanup(); });
+      res.on('close', () => { if (!res.writableFinished) stream.destroy(); });
+      stream.pipe(res);
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get('/api/operations/settings-export', requireAdminApi, (req, res) => {
+    const payload = buildPublicSettingsExport();
+    const wantDownload = ['1', 'true', 'yes'].includes(String(req.query.download || '').toLowerCase());
+    logSystemEvent('info', 'operations', 'settings export', { user: req.user.username, download: wantDownload });
+    if (wantDownload) {
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      res.setHeader('Content-Disposition', `attachment; filename="inpx-library-settings-${stamp}.json"`);
+      res.type('application/json; charset=utf-8');
+      return res.send(`${JSON.stringify(payload, null, 2)}\n`);
+    }
+    res.json(payload);
+  });
+
+  app.post('/api/operations/reindex', requireAdminApi, (req, res) => {
+    const mode = String(req.body?.mode || req.query?.mode || 'incremental');
+    const force = mode === 'full';
+    if (operationsState.sourceDeleteRunning) {
+      return apiFail(res, 409, ApiErrorCode.CONFLICT, t('admin.sources.deleteInProgress'));
+    }
+    if (operationsState.sidecarRunning) {
+      return apiFail(res, 409, ApiErrorCode.CONFLICT, 'Sidecar rebuild is in progress');
+    }
+    operationsState.lastReindexRequestedAt = new Date().toISOString();
+    clearPageDataCache();
+    const started = startBackgroundIndexing(force, !force);
+    if (!started) {
+      return apiFail(res, 409, ApiErrorCode.CONFLICT, t('admin.reindexAlreadyRunning'));
+    }
+    operationsState.reindexRunning = true;
+    logSystemEvent('info', 'operations', `reindex requested (${mode})`, { mode, requestedAt: operationsState.lastReindexRequestedAt, user: req.user.username });
+    res.json({ ok: true, started: true, mode, requestedAt: operationsState.lastReindexRequestedAt });
+  });
+
+  app.post('/api/operations/reindex-pause', requireAdminApi, (req, res) => {
+    const ok = requestIndexPause();
+    if (!ok) {
+      return res.json({ ok: true, paused: false, skipped: true, reason: 'index_not_active', indexStatus: getIndexStatus() });
+    }
+    logSystemEvent('info', 'operations', 'reindex pause requested', { user: req.user.username });
+    res.json({ ok: true, paused: true, indexStatus: getIndexStatus() });
+  });
+
+  app.post('/api/operations/reindex-resume', requireAdminApi, (req, res) => {
+    const ok = requestIndexResume();
+    if (!ok) {
+      return res.json({ ok: true, paused: false, skipped: true, reason: 'index_not_active', indexStatus: getIndexStatus() });
+    }
+    logSystemEvent('info', 'operations', 'reindex resume requested', { user: req.user.username });
+    res.json({ ok: true, paused: false, indexStatus: getIndexStatus() });
+  });
+
+  app.post('/api/operations/reindex-stop', requireAdminApi, (req, res) => {
+    const ok = requestIndexStop();
+    if (!ok) {
+      return res.json({ ok: true, stopping: false, skipped: true, reason: 'index_not_active', indexStatus: getIndexStatus() });
+    }
+    logSystemEvent('warn', 'operations', 'reindex stop requested', { user: req.user.username });
+    res.json({ ok: true, stopping: true, indexStatus: getIndexStatus() });
+  });
+
+  app.post('/api/operations/reindex-toggle-pause', requireAdminApi, (req, res) => {
+    const status = getIndexStatus();
+    if (!status.active) {
+      return res.json({ ok: true, paused: false, skipped: true, reason: 'index_not_active', indexStatus: status });
+    }
+    const shouldResume = Boolean(status.pauseRequested || status.paused);
+    const ok = shouldResume ? requestIndexResume() : requestIndexPause();
+    if (!ok) {
+      return res.json({ ok: true, paused: false, skipped: true, reason: 'index_not_active', indexStatus: getIndexStatus() });
+    }
+    logSystemEvent('info', 'operations', shouldResume ? 'reindex resume requested' : 'reindex pause requested', { user: req.user.username });
+    return res.json({ ok: true, paused: !shouldResume, indexStatus: getIndexStatus() });
+  });
+
+  app.post('/api/operations/sidecar-rebuild', requireAdminApi, (req, res) => {
+    if (operationsState.sidecarRunning) {
+      return apiFail(res, 409, ApiErrorCode.CONFLICT, 'Sidecar rebuild already running');
+    }
+    if (operationsState.sourceDeleteRunning) {
+      return apiFail(res, 409, ApiErrorCode.CONFLICT, t('admin.sources.deleteInProgress'));
+    }
+    if (getIndexStatus().active) {
+      return apiFail(res, 409, ApiErrorCode.CONFLICT, 'Operation is blocked during indexing');
+    }
+    const sourceIdRaw = req.body?.sourceId;
+    const sourceId = sourceIdRaw == null || String(sourceIdRaw).trim() === '' ? null : Number(sourceIdRaw);
+    if (sourceIdRaw != null && String(sourceIdRaw).trim() !== '' && (!Number.isFinite(sourceId) || sourceId <= 0)) {
+      return apiFail(res, 400, ApiErrorCode.VALIDATION, 'sourceId must be a positive number');
+    }
+    const sources = sourceId
+      ? [getSourceById(sourceId)].filter(Boolean)
+      : getSources().filter((s) => s.enabled);
+    if (!sources.length) {
+      return apiFail(res, 404, ApiErrorCode.NOT_FOUND, 'No sources found');
+    }
+    operationsState.sidecarRunning = true;
+    operationsState.lastSidecarRequestedAt = new Date().toISOString();
+    logSystemEvent('info', 'operations', 'sidecar rebuild requested', {
+      user: req.user.username, sourceId: sourceId || null, count: sources.length
+    });
+    res.json({
+      ok: true, started: true, requestedAt: operationsState.lastSidecarRequestedAt,
+      sources: sources.map((s) => ({ id: s.id, name: s.name, type: s.type }))
+    });
+    (async () => {
+      const failures = [];
+      try {
+        for (const source of sources) {
+          const root = source.type === 'inpx'
+            ? path.dirname(path.resolve(String(source.path || '')))
+            : path.resolve(String(source.path || ''));
+          try {
+            await refreshFlibustaSidecarForSource(source.id, root, { rebuildAuxiliary: true });
+          } catch (error) {
+            failures.push({ id: source.id, name: source.name, error: error.message });
+          }
+        }
+      } catch (error) {
+        logSystemEvent('error', 'operations', 'sidecar rebuild failed', { error: error.message });
+      } finally {
+        operationsState.sidecarRunning = false;
+        if (failures.length) {
+          logSystemEvent('error', 'operations', 'sidecar rebuild completed with errors', { failures });
+        } else {
+          logSystemEvent('info', 'operations', 'sidecar rebuild completed', { count: sources.length });
+        }
+      }
+    })().catch((error) => {
+      // Absolute last-resort catch
+      operationsState.sidecarRunning = false;
+      console.error('[admin] sidecar rebuild unhandled:', error);
+    });
+  });
+
+  app.post('/api/operations/repair', requireAdminApi, (req, res) => {
+    const started = runRepairMetadata();
+    res.json({ ok: started, started, operations: getOperationsSnapshot() });
+  });
+
+  app.post('/api/operations/cache-clear', requireAdminApi, (req, res) => {
+    const deleted = clearBookDetailsCache();
+    logSystemEvent('info', 'operations', 'book details cache cleared', { user: req.user.username, deleted });
+    res.json({ ok: true, deleted, operations: getOperationsSnapshot() });
+  });
+
+  app.post('/api/operations/restart', requireAdminApi, (req, res) => {
+    logSystemEvent('info', 'operations', 'server restart requested', { user: req.user.username });
+    res.json({ ok: true, message: t('admin.operations.restarting') });
+    setTimeout(() => {
+      // Under systemd the cgroup kills all children on exit, so spawning
+      // server-control.js is pointless — just exit and let systemd restart.
+      // Use exit code 1 so Restart=on-failure also triggers a restart.
+      if (!process.env.INVOCATION_ID) {
+        const child = spawn(process.execPath, [path.join(config.rootDir, 'scripts', 'server-control.js'), 'restart'], {
+          cwd: config.rootDir, detached: true, stdio: 'ignore'
+        });
+        child.unref();
+        gracefulExit();
+      } else {
+        gracefulExit(1);
+      }
+    }, 500);
+  });
+
+  // --- Update from ZIP --- (реализация — services/self-update.js)
+
+  app.get('/api/operations/update-log', requireAdminApi, (req, res) => {
+    try {
+      res.json({ ok: true, log: readUpdateLog(), running: getUpdateState().running });
+    } catch (error) {
+      res.json({
+        ok: false, code: ApiErrorCode.UPDATE_LOG_READ_ERROR,
+        log: '', running: getUpdateState().running, error: error.message
+      });
+    }
+  });
+
+  app.post('/api/operations/update', requireAdminApi, express.raw({ type: '*/*', limit: '200mb' }), (req, res) => {
+    const updateLogLocale = resolveLocale(req);
+    /**
+     * Форматируем ключи из self-update.js в локализованные сообщения.
+     * Логика i18n остаётся в этом слое, сервис оперирует абстрактным «key + params».
+     */
+    const logLine = (key, params = {}) => {
+      runWithLocaleLang(updateLogLocale, () => {
+        const fullKey = `update.log.${key}`;
+        const line = Object.keys(params).length
+          ? tp(fullKey, { ...params, unit: t('common.unitMB') })
+          : t(fullKey);
+        appendUpdateLog(line);
+      });
+    };
+
+    const prev = getUpdateState();
+    const wasTimedOut = prev.running && isUpdateTimedOut();
+    if (!beginUpdate()) {
+      // Идёт активный апдейт, не истёкший по таймауту
+      return apiFail(res, 409, ApiErrorCode.UPDATE_RUNNING, t('admin.update.running'));
+    }
+    if (wasTimedOut) logLine('timeoutReset');
+    const zipBuffer = req.body;
+    if (!Buffer.isBuffer(zipBuffer) || zipBuffer.length < 100) {
+      // Откатываем флаг, т. к. beginUpdate() его уже выставил
+      endUpdate();
+      return apiFail(res, 400, ApiErrorCode.UPDATE_BAD_ARCHIVE, t('admin.update.badArchive'));
+    }
+    logSystemEvent('info', 'operations', 'update started', { user: req.user.username, size: zipBuffer.length });
+    res.json({ ok: true, message: t('admin.update.started') });
+
+    void runUpdateFromZip(zipBuffer, {
+      log: logLine,
+      sysLog: (msg, meta = {}) => logSystemEvent('info', 'operations', msg, { ...meta, user: req.user.username }),
+      sysLogError: (msg, meta = {}) => logSystemEvent('error', 'operations', msg, { ...meta, user: req.user.username }),
+      username: req.user.username,
+      scheduleRestart: () => {
+        if (!process.env.INVOCATION_ID) {
+          const child = spawn(process.execPath, [path.join(config.rootDir, 'scripts', 'server-control.js'), 'restart'], {
+            cwd: config.rootDir, detached: true, stdio: 'ignore'
+          });
+          child.unref();
+          gracefulExit();
+        } else {
+          gracefulExit(1);
+        }
+      }
+    });
+  });
+
+  app.post('/api/operations/events-retain', requireAdminApi, (req, res) => {
+    const deleted = retainRecentSystemEvents(SYSTEM_EVENTS_RETAIN_COUNT);
+    logSystemEvent('info', 'operations', 'system events retained', { user: req.user.username, deleted, kept: SYSTEM_EVENTS_RETAIN_COUNT });
+    res.json({ ok: true, deleted, kept: SYSTEM_EVENTS_RETAIN_COUNT, operations: getOperationsSnapshot(), events: getRecentSystemEvents() });
+  });
+
+  app.post('/admin/events/clear', requireAdminWeb, (req, res) => {
+    try {
+      const deleted = clearSystemEventsTable();
+      logSystemEvent('info', 'operations', 'system events cleared', { user: req.user.username, deleted });
+      res.redirect('/admin/events?flash=' + encodeURIComponent(`${t('admin.events.clearedFlash')} ${countLabel('record', deleted)}.`));
+    } catch (error) {
+      res.redirect('/admin/events?flash=' + encodeURIComponent(error.message));
+    }
+  });
+
+  // --- Duplicates ---
+
+  app.get('/admin/duplicates', requireAdminWeb, (req, res) => {
+    res.send(renderAdminDuplicates({
+      user: req.user, stats: getCachedStats(), indexStatus: getIndexStatus(),
+      flash: String(req.query.flash || ''), csrfToken: req.csrfToken || ''
+    }));
+  });
+
+  app.get('/api/admin/duplicates', requireAdminApi, (req, res) => {
+    const page = Math.max(1, Math.floor(Number(req.query.page) || 1));
+    const pageSize = 50;
+    const filter = String(req.query.filter || '').trim();
+    const result = getDuplicateGroups({ page, pageSize, filter });
+    const preview = previewAutoClean();
+    res.json({ ok: true, groups: result.groups, total: result.total, page, pageSize, filter, preview });
+  });
+
+  app.post('/api/admin/duplicates/delete', requireAdminApi, (req, res) => {
+    // Запрещаем тяжёлые мутации по книгам, пока идёт индексация:
+    // они конкурируют с индексатором за SQLite WAL и могут блокировать event-loop.
+    if (getIndexStatus().active) {
+      return res.status(409).json({ ok: false, error: t('admin.duplicates.blockedDuringIndexing') || 'Operation is blocked during indexing' });
+    }
+    const bookId = String(req.body.bookId || '').trim();
+    if (!bookId) return res.status(400).json({ ok: false, error: 'Missing book ID' });
+    try {
+      const changes = softDeleteBook(bookId);
+      if (changes) {
+        invalidateDuplicatesCache();
+        clearPageDataCache();
+        logSystemEvent('info', 'operations', 'duplicate book soft-deleted', { actor: req.user.username, bookId });
+      }
+      res.json({ ok: true, message: changes ? t('admin.duplicates.flashDeleted') : t('admin.duplicates.flashNotFound') });
+    } catch (error) {
+      res.status(500).json({ ok: false, error: error.message });
+    }
+  });
+
+  app.post('/api/admin/duplicates/auto-clean', requireAdminApi, (req, res) => {
+    if (getIndexStatus().active) {
+      return res.status(409).json({ ok: false, error: t('admin.duplicates.blockedDuringIndexing') || 'Operation is blocked during indexing' });
+    }
+    try {
+      const result = autoCleanDuplicates();
+      invalidateDuplicatesCache();
+      clearPageDataCache();
+      logSystemEvent('info', 'operations', 'auto-clean duplicates', {
+        actor: req.user.username, groupsCleaned: result.groupsCleaned, totalDeleted: result.totalDeleted
+      });
+      const msg = tp('admin.duplicates.autoCleanDone', { groups: result.groupsCleaned, deleted: result.totalDeleted });
+      res.json({ ok: true, message: msg, groupsCleaned: result.groupsCleaned, totalDeleted: result.totalDeleted });
+    } catch (error) {
+      res.status(500).json({ ok: false, error: error.message });
+    }
+  });
+
+  app.get('/api/admin/suppressed', requireAdminApi, (req, res) => {
+    const page = Math.max(1, Math.floor(Number(req.query.page) || 1));
+    const filter = String(req.query.filter || '').trim();
+    const result = getSuppressedBooks({ page, pageSize: 50, filter });
+    res.json({ ok: true, ...result, page, pageSize: 50, filter });
+  });
+
+  app.post('/api/admin/duplicates/unsuppress', requireAdminApi, (req, res) => {
+    if (getIndexStatus().active) {
+      return res.status(409).json({ ok: false, error: t('admin.duplicates.blockedDuringIndexing') || 'Operation is blocked during indexing' });
+    }
+    const bookId = String(req.body.bookId || '').trim();
+    if (!bookId) return res.status(400).json({ ok: false, error: 'Missing book ID' });
+    try {
+      const restored = unsuppressBook(bookId);
+      if (restored) {
+        invalidateDuplicatesCache();
+        refreshCatalogBookCounts().catch(err => console.error('[refreshCatalogBookCounts] after unsuppressBook:', err));
+      }
+      clearPageDataCache();
+      logSystemEvent('info', 'operations', 'book unsuppressed', { actor: req.user.username, bookId });
+      res.json({ ok: true, message: t('admin.duplicates.flashUnsuppressed') });
+    } catch (error) {
+      res.status(500).json({ ok: false, error: error.message });
+    }
+  });
+
+  app.post('/api/admin/duplicates/unsuppress-all', requireAdminApi, (req, res) => {
+    if (getIndexStatus().active) {
+      return res.status(409).json({ ok: false, error: t('admin.duplicates.blockedDuringIndexing') || 'Operation is blocked during indexing' });
+    }
+    try {
+      const count = unsuppressAll();
+      if (count > 0) {
+        invalidateDuplicatesCache();
+        refreshCatalogBookCounts().catch(err => console.error('[refreshCatalogBookCounts] after unsuppressAll:', err));
+      }
+      clearPageDataCache();
+      logSystemEvent('info', 'operations', 'all books unsuppressed', { actor: req.user.username, count });
+      res.json({ ok: true, message: tp('admin.duplicates.flashUnsuppressedAll', { n: count }), count });
+    } catch (error) {
+      res.status(500).json({ ok: false, error: error.message });
+    }
+  });
+
+  // --- Content management (languages + genres) ---
+
+  app.get('/admin/languages', requireAdminWeb, (req, res) => res.redirect('/admin/content'));
+
+  const CONTENT_LANG_GENRE_CACHE_TTL_MS = 60_000;
+
+  app.get('/admin/content', requireAdminWeb, (req, res) => {
+    const allLangs = getCachedPageData('admin:distinct-langs', () => getDistinctLanguages(), CONTENT_LANG_GENRE_CACHE_TTL_MS);
+    const excludedLangs = getSetting('excluded_languages');
+    const excludedLangSet = new Set(
+      excludedLangs ? excludedLangs.split(',').map(s => s.trim()).filter(Boolean) : []
+    );
+    const allGenres = getCachedPageData('admin:distinct-genres', () => getDistinctGenres(), CONTENT_LANG_GENRE_CACHE_TTL_MS);
+    const excludedGenres = getSetting('excluded_genres');
+    const excludedGenreSet = new Set(
+      excludedGenres ? excludedGenres.split(',').map(s => s.trim()).filter(Boolean) : []
+    );
+    res.send(renderAdminContent({
+      user: req.user, stats: getCachedStats(), indexStatus: getIndexStatus(),
+      languages: allLangs, excludedLangSet,
+      genres: allGenres, excludedGenreSet,
+      flash: String(req.query.flash || ''), csrfToken: req.csrfToken || ''
+    }));
+  });
+
+  app.post('/admin/content', requireAdminWeb, async (req, res) => {
+    // Пока идёт индексация, не трогаем excluded_* и не делаем DROP/CREATE VIEW:
+    // SQLite может заблокировать или оставить active_books в полусогласованном состоянии.
+    if (getIndexStatus().active) {
+      return res.redirect('/admin/content?flash=' + encodeURIComponent(
+        t('admin.content.blockedDuringIndexing') || 'Change the filter after indexing finishes'
+      ));
+    }
+    // Сохраняем предыдущие значения, чтобы откатить, если rebuildActiveBooksView() упадёт.
+    const prevExcludedLangs = getSetting('excluded_languages') || '';
+    const prevExcludedGenres = getSetting('excluded_genres') || '';
+    let committed = false;
+    try {
+      // Languages
+      const allLangs = getDistinctLanguages();
+      const allLangCodes = allLangs.map(l => l.code);
+      const rawLang = req.body.enabled_lang || [];
+      const enabledLang = new Set(Array.isArray(rawLang) ? rawLang : [rawLang]);
+      const excludedLang = allLangCodes.filter(code => !enabledLang.has(code));
+      setSetting('excluded_languages', excludedLang.join(','));
+
+      // Genres
+      const allGenres = getDistinctGenres();
+      const allGenreCodes = allGenres.map(g => g.code);
+      const rawGenre = req.body.enabled_genre || [];
+      const enabledGenre = new Set(Array.isArray(rawGenre) ? rawGenre : [rawGenre]);
+      const excludedGenre = allGenreCodes.filter(code => !enabledGenre.has(code));
+      setSetting('excluded_genres', excludedGenre.join(','));
+
+      await rebuildActiveBooksView();
+      invalidateDuplicatesCache();
+      committed = true;
+      clearPageDataCache();
+      logSystemEvent('info', 'admin', 'content filter updated', {
+        admin: req.user.username,
+        excludedLangs: excludedLang.join(','),
+        excludedGenres: excludedGenre.join(',')
+      });
+      res.redirect('/admin/content?flash=' + encodeURIComponent(t('admin.content.saved')));
+    } catch (error) {
+      if (!committed) {
+        // Откатываем настройки, чтобы UI и active_books снова совпали.
+        try {
+          setSetting('excluded_languages', prevExcludedLangs);
+          setSetting('excluded_genres', prevExcludedGenres);
+          // Попытка восстановить view из старых значений (best-effort).
+          await rebuildActiveBooksView();
+          invalidateDuplicatesCache();
+        } catch (rollbackErr) {
+          logSystemEvent('error', 'admin', 'content filter rollback failed', {
+            admin: req.user.username, error: rollbackErr.message
+          });
+        }
+      }
+      logSystemEvent('error', 'admin', 'content filter update failed', {
+        admin: req.user.username, error: error.message
+      });
+      res.redirect('/admin/content?flash=' + encodeURIComponent(error.message));
+    }
+  });
+}
