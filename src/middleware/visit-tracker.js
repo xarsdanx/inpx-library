@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { recordVisitEvent } from '../db.js';
+import { addVisitorDwell, recordVisitEvent } from '../db.js';
 
 const COOKIE = 'vid';
 const COOKIE_MAX_AGE = 365 * 24 * 60 * 60;
@@ -52,8 +52,36 @@ function classifyCrawler(ua) {
   return '';
 }
 
+function isPrivateIp(ip) {
+  const value = String(ip || '').replace(/^::ffff:/, '').toLowerCase();
+  if (!value || value === '::1' || value === '127.0.0.1') return true;
+  if (value.startsWith('10.') || value.startsWith('192.168.') || value.startsWith('169.254.')) return true;
+  if (value.startsWith('fe80:') || value.startsWith('fc') || value.startsWith('fd')) return true;
+  const parts = value.split('.');
+  if (parts.length === 4 && parts[0] === '172') {
+    const second = Number(parts[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  return false;
+}
+
+function forwardedClientIp(req) {
+  const real = String(req.headers['x-real-ip'] || '').split(',')[0].trim().replace(/^::ffff:/, '');
+  if (real && !isPrivateIp(real)) return real;
+  const chain = String(req.headers['x-forwarded-for'] || '')
+    .split(',')
+    .map((part) => part.trim().replace(/^::ffff:/, ''))
+    .filter(Boolean);
+  for (const hop of chain) {
+    if (!isPrivateIp(hop)) return hop;
+  }
+  return real || chain[0] || '';
+}
+
 function clientIp(req) {
-  return String(req.ip || req.socket?.remoteAddress || '').replace(/^::ffff:/, '').slice(0, 64);
+  const socketIp = String(req.ip || req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
+  const picked = socketIp && !isPrivateIp(socketIp) ? socketIp : (forwardedClientIp(req) || socketIp);
+  return String(picked || '').slice(0, 64);
 }
 
 function readCookie(req, name) {
@@ -126,6 +154,19 @@ function identify(req, res) {
     userAgent: ua,
     username: username.slice(0, 64),
   };
+}
+
+export function presenceHandler(req, res) {
+  try {
+    const ms = Math.floor(Number(req.body?.ms) || 0);
+    if (ms >= 1000 && ms <= 120000 && !classifyCrawler(req.headers['user-agent'])) {
+      const vid = readCookie(req, COOKIE);
+      if (VID_RE.test(vid)) addVisitorDwell(`h:${vid}`, ms);
+    }
+  } catch (err) {
+    console.warn('[visits] presence failed:', err.message);
+  }
+  res.json({ ok: true });
 }
 
 export function visitTracker(req, res, next) {

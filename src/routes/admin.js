@@ -6,6 +6,7 @@ import { config } from '../config.js';
 import { runWithLocaleLang, resolveLocale, t, tp, countLabel, translateKnownErrorMessage, setDefaultLocale } from '../i18n.js';
 import { ApiErrorCode, apiFail } from '../api-errors.js';
 import { requireAdminWeb, requireAdminApi } from '../middleware/auth.js';
+import { presenceHandler } from '../middleware/visit-tracker.js';
 import { getCachedPageData, clearPageDataCache } from '../services/cache.js';
 import { invalidateAllRecommendations } from '../services/recommendations.js';
 import { verifySmtpConnection } from '../services/email.js';
@@ -638,6 +639,8 @@ export function registerAdminRoutes(app, deps) {
     const visitors = listRecentVisitors({ period, kind, limit: req.query.limit });
     res.json({ ok: true, visitors });
   });
+
+  app.post('/api/presence', presenceHandler);
 
   app.get('/admin/events', requireAdminWeb, (req, res) => {
     const stats = getCachedStats();

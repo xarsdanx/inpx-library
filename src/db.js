@@ -1071,6 +1071,13 @@ WHERE rp.progress >= 99
     );
     CREATE INDEX IF NOT EXISTS idx_visit_events_day_kind ON visit_events(day, kind);
     CREATE INDEX IF NOT EXISTS idx_visit_events_visitor ON visit_events(visitor_key, ts);
+
+    CREATE TABLE IF NOT EXISTS visitor_dwell (
+      visitor_key TEXT NOT NULL,
+      day TEXT NOT NULL,
+      dwell_ms INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (visitor_key, day)
+    );
   `);
 
 
@@ -2789,6 +2796,7 @@ export async function createDatabaseBackup(reason = 'manual') {
 const VISIT_SESSION_GAP_MS = 30 * 60 * 1000;
 
 let _recordVisitTx;
+let _addDwell;
 
 function visitNum(value) {
   return Number(value) || 0;
@@ -2816,6 +2824,10 @@ function normalizeVisitPeriod(period) {
 
 function ensureVisitApi() {
   if (_recordVisitTx) return;
+  _addDwell = db.prepare(`
+    INSERT INTO visitor_dwell (visitor_key, day, dwell_ms) VALUES (?, ?, ?)
+    ON CONFLICT(visitor_key, day) DO UPDATE SET dwell_ms = dwell_ms + excluded.dwell_ms
+  `);
   const getProfile = db.prepare(`SELECT last_seen, sessions, hits FROM visitor_profiles WHERE visitor_key = ?`);
   const insertProfile = db.prepare(`
     INSERT INTO visitor_profiles (
@@ -2868,6 +2880,19 @@ function ensureVisitApi() {
       row.ip, row.path, row.username, isNewVisitor, isNewSession
     );
   });
+}
+
+export function addVisitorDwell(visitorKey, ms) {
+  const add = Math.max(0, Math.min(120000, Math.floor(Number(ms) || 0)));
+  const key = String(visitorKey || '').slice(0, 80);
+  if (!key || add < 1000) return;
+  try {
+    ensureVisitApi();
+    const ts = Date.now();
+    _addDwell.run(key, localDay(new Date(ts)), add);
+  } catch (err) {
+    console.warn('[visits] dwell failed:', err.message);
+  }
 }
 
 export function recordVisitEvent({ visitorKey, kind, crawler = '', ip = '', path = '/', userAgent = '', username = '' }) {
@@ -3009,13 +3034,89 @@ export function getVisitStats(period = 'month') {
   return { period: safePeriod, since, summary, byDay, topPages, crawlers, totals };
 }
 
+const VISIT_LAST_PAGE_MS = 30 * 1000;
+
+function visitorPresence(keys, since, kind) {
+  const empty = { dwell: new Map(), spent: new Map(), entryIp: new Map(), otherIps: new Map() };
+  if (!keys.length) return empty;
+  const marks = keys.map(() => '?').join(',');
+  const dwell = new Map();
+  for (const row of db.prepare(`
+    SELECT visitor_key, SUM(dwell_ms) AS dwell_ms
+    FROM visitor_dwell
+    WHERE day >= ? AND visitor_key IN (${marks})
+    GROUP BY visitor_key
+  `).all(since, ...keys)) {
+    dwell.set(row.visitor_key, visitNum(row.dwell_ms));
+  }
+
+  const byIp = new Map();
+  for (const row of db.prepare(`
+    SELECT visitor_key, ip,
+           MAX(ts) AS last_ts,
+           MAX(CASE WHEN is_new_session = 1 THEN ts ELSE 0 END) AS session_ts
+    FROM visit_events
+    WHERE day >= ? AND kind = ? AND ip != '' AND visitor_key IN (${marks})
+    GROUP BY visitor_key, ip
+  `).all(since, kind, ...keys)) {
+    const list = byIp.get(row.visitor_key) || [];
+    list.push({
+      ip: row.ip,
+      lastTs: visitNum(row.last_ts),
+      sessionTs: visitNum(row.session_ts),
+    });
+    byIp.set(row.visitor_key, list);
+  }
+  const entryIp = new Map();
+  const otherIps = new Map();
+  for (const [key, list] of byIp) {
+    const sorted = list.slice().sort((a, b) => (b.sessionTs - a.sessionTs) || (b.lastTs - a.lastTs));
+    const main = sorted.find((item) => item.sessionTs > 0) || sorted[0];
+    entryIp.set(key, main?.ip || '');
+    otherIps.set(key, sorted.filter((item) => item.ip && item.ip !== main?.ip).map((item) => item.ip));
+  }
+
+  const spent = new Map();
+  let currentKey = '';
+  let prev = 0;
+  let total = 0;
+  let sessions = 0;
+  const flush = () => {
+    if (!currentKey) return;
+    if (sessions) total += sessions * VISIT_LAST_PAGE_MS;
+    const visible = dwell.get(currentKey) || 0;
+    spent.set(currentKey, Math.max(total, visible));
+  };
+  for (const row of db.prepare(`
+    SELECT visitor_key, ts FROM visit_events
+    WHERE day >= ? AND kind = ? AND visitor_key IN (${marks})
+    ORDER BY visitor_key, ts
+  `).all(since, kind, ...keys)) {
+    const ts = visitNum(row.ts);
+    if (row.visitor_key !== currentKey) {
+      flush();
+      currentKey = row.visitor_key;
+      prev = ts;
+      total = 0;
+      sessions = 1;
+      continue;
+    }
+    const gap = ts - prev;
+    if (gap > VISIT_SESSION_GAP_MS) sessions += 1;
+    else if (gap > 0) total += gap;
+    prev = ts;
+  }
+  flush();
+  return { dwell, spent, entryIp, otherIps };
+}
+
 export function listRecentVisitors({ period = 'month', kind = 'human', limit = 200 } = {}) {
   ensureVisitApi();
   const since = visitPeriodStart(normalizeVisitPeriod(period));
   const safeKind = kind === 'bot' ? 'bot' : 'human';
   const safeLimit = Math.max(1, Math.min(1000, Number(limit) || 200));
-  return db.prepare(`
-    SELECT p.kind, p.crawler, p.last_ip AS ip, p.username, p.last_path AS path,
+  const rows = db.prepare(`
+    SELECT p.visitor_key, p.kind, p.crawler, p.last_ip AS ip, p.username, p.last_path AS path,
            p.user_agent AS user_agent, p.first_seen, p.last_seen,
            ev.period_hits, ev.period_sessions, ev.period_new
     FROM visitor_profiles p
@@ -3030,19 +3131,26 @@ export function listRecentVisitors({ period = 'month', kind = 'human', limit = 2
     ) ev ON ev.visitor_key = p.visitor_key
     ORDER BY p.last_seen DESC
     LIMIT ?
-  `).all(since, safeKind, safeLimit).map((row) => ({
-    kind: row.kind,
-    crawler: row.crawler || '',
-    ip: row.ip || '',
-    username: row.username || '',
-    path: row.path || '',
-    userAgent: String(row.user_agent || '').slice(0, 180),
-    firstSeen: visitNum(row.first_seen),
-    lastSeen: visitNum(row.last_seen),
-    periodHits: visitNum(row.period_hits),
-    periodSessions: visitNum(row.period_sessions),
-    isNew: visitNum(row.period_new) === 1,
-  }));
+  `).all(since, safeKind, safeLimit);
+  const presence = visitorPresence(rows.map((row) => row.visitor_key), since, safeKind);
+  return rows.map((row) => {
+    const arrived = presence.entryIp.get(row.visitor_key) || row.ip || '';
+    return {
+      kind: row.kind,
+      crawler: row.crawler || '',
+      ip: arrived,
+      otherIps: presence.otherIps.get(row.visitor_key) || [],
+      username: row.username || '',
+      path: row.path || '',
+      userAgent: String(row.user_agent || '').slice(0, 180),
+      firstSeen: visitNum(row.first_seen),
+      lastSeen: visitNum(row.last_seen),
+      periodHits: visitNum(row.period_hits),
+      periodSessions: visitNum(row.period_sessions),
+      spentMs: presence.spent.get(row.visitor_key) || 0,
+      isNew: visitNum(row.period_new) === 1,
+    };
+  });
 }
 
 export function pruneVisitEventsOlderThan(days = 400) {

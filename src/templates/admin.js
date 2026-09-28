@@ -1202,7 +1202,7 @@ export function renderAdminStats({ user, stats = {}, indexStatus = {}, csrfToken
   const content = `
     <div class="admin-section">
       <h2>Статистика посещений</h2>
-      <p style="color:var(--muted);max-width:760px;">Уникальные — разные люди. Повторный заход — новый визит того же человека, если с прошлого просмотра прошло больше 30 минут. Просмотры ботов скрыты, пока не включена галочка.</p>
+      <p style="color:var(--muted);max-width:760px;">Уникальные — разные люди. Повторный заход — новый визит того же человека, если с прошлого просмотра прошло больше 30 минут. IP — адрес, с которого человек зашёл. Время на сайте — пока вкладка была открыта; для старых визитов оно считается по паузам между страницами. Просмотры ботов скрыты, пока не включена галочка.</p>
       ${flash ? `<div class="flash">${flash}</div>` : ''}
 
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:16px 0 20px;">
@@ -1261,6 +1261,22 @@ export function renderAdminStats({ user, stats = {}, indexStatus = {}, csrfToken
         if (parts.length !== 3) return esc(iso);
         return parts[2] + '.' + parts[1] + '.' + parts[0];
       }
+      function fmtSpent(ms) {
+        const sec = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+        if (!sec) return '—';
+        if (sec < 60) return sec + ' с';
+        const min = Math.floor(sec / 60);
+        if (min < 60) return min + ' мин';
+        const hours = Math.floor(min / 60);
+        const rest = min % 60;
+        return rest ? (hours + ' ч ' + rest + ' мин') : (hours + ' ч');
+      }
+      function ipCell(row) {
+        const extra = Array.isArray(row.otherIps) ? row.otherIps.filter(Boolean) : [];
+        let html = esc(row.ip || '—');
+        if (extra.length) html += '<div class="muted" style="font-size:12px;">ещё ' + esc(extra.join(', ')) + '</div>';
+        return html;
+      }
       function card(value, label) {
         return '<div class="stat-card"><span class="stat-value">' + num(value) + '</span><span class="stat-label">' + esc(label) + '</span></div>';
       }
@@ -1299,6 +1315,7 @@ export function renderAdminStats({ user, stats = {}, indexStatus = {}, csrfToken
           if (!data.ok) throw new Error(data.error || 'Не удалось загрузить статистику');
           lastStats = data.stats;
           renderStats(lastStats);
+          loadVisitors('human', true);
         } catch (err) {
           document.getElementById('stats-content').innerHTML = '<p style="color:var(--err);">Ошибка: ' + esc(err.message) + '</p>';
         }
@@ -1366,11 +1383,13 @@ export function renderAdminStats({ user, stats = {}, indexStatus = {}, csrfToken
         document.getElementById('stats-content').innerHTML = html;
       }
 
-      async function loadVisitors(kind) {
+      async function loadVisitors(kind, keepPeriod) {
         if (kind === 'bot' && !showBots) return;
-        document.querySelectorAll('.period-btn').forEach(function (button) {
-          button.classList.toggle('active', button.dataset.period === (kind === 'bot' ? 'bots' : 'people'));
-        });
+        if (!keepPeriod) {
+          document.querySelectorAll('.period-btn').forEach(function (button) {
+            button.classList.toggle('active', button.dataset.period === (kind === 'bot' ? 'bots' : 'people'));
+          });
+        }
         const box = document.getElementById('visitor-list');
         box.dataset.kind = kind;
         box.style.display = 'block';
@@ -1387,13 +1406,13 @@ export function renderAdminStats({ user, stats = {}, indexStatus = {}, csrfToken
           let html = '<h3>' + (kind === 'bot' ? 'Боты' : 'Люди') + '</h3><div class="visit-scroll"><table class="visit-table"><thead><tr>';
           html += kind === 'bot'
             ? '<th>Бот</th><th>IP</th><th>Просмотры</th><th>Заходы</th><th>Последний</th><th>Страница</th><th>User-Agent</th>'
-            : '<th>Пользователь</th><th>IP</th><th>Кто</th><th>Просмотры</th><th>Заходы</th><th>Последний</th><th>Страница</th><th>User-Agent</th>';
+            : '<th>Пользователь</th><th>IP входа</th><th>На сайте</th><th>Кто</th><th>Просмотры</th><th>Заходы</th><th>Последний</th><th>Страница</th><th>User-Agent</th>';
           html += '</tr></thead><tbody>';
           html += rows.map(function (row) {
             if (kind === 'bot') {
-              return '<tr><td>' + esc(row.crawler) + '</td><td>' + esc(row.ip) + '</td><td>' + num(row.periodHits) + '</td><td>' + num(row.periodSessions) + '</td><td>' + esc(fmtTs(row.lastSeen)) + '</td><td>' + esc(row.path) + '</td><td>' + esc(row.userAgent) + '</td></tr>';
+              return '<tr><td>' + esc(row.crawler) + '</td><td>' + ipCell(row) + '</td><td>' + num(row.periodHits) + '</td><td>' + num(row.periodSessions) + '</td><td>' + esc(fmtTs(row.lastSeen)) + '</td><td>' + esc(row.path) + '</td><td>' + esc(row.userAgent) + '</td></tr>';
             }
-            return '<tr><td>' + esc(row.username || 'гость') + '</td><td>' + esc(row.ip) + '</td><td>' + (row.isNew ? 'новый' : 'вернулся') + '</td><td>' + num(row.periodHits) + '</td><td>' + num(row.periodSessions) + '</td><td>' + esc(fmtTs(row.lastSeen)) + '</td><td>' + esc(row.path) + '</td><td>' + esc(row.userAgent) + '</td></tr>';
+            return '<tr><td>' + esc(row.username || 'гость') + '</td><td>' + ipCell(row) + '</td><td title="Пока вкладка была открыта. Для старых визитов — по паузам между страницами.">' + esc(fmtSpent(row.spentMs)) + '</td><td>' + (row.isNew ? 'новый' : 'вернулся') + '</td><td>' + num(row.periodHits) + '</td><td>' + num(row.periodSessions) + '</td><td>' + esc(fmtTs(row.lastSeen)) + '</td><td>' + esc(row.path) + '</td><td>' + esc(row.userAgent) + '</td></tr>';
           }).join('');
           html += '</tbody></table></div>';
           box.innerHTML = html;

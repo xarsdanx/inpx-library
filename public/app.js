@@ -5502,3 +5502,45 @@ document.addEventListener('click', async (event) => {
   }
 });
 
+(function trackVisibleTime() {
+  const tickMs = 15000;
+  let stamp = Date.now();
+  let timer = 0;
+  function csrf() {
+    return document.querySelector('meta[name="csrf-token"]')?.content || '';
+  }
+  function send(ms) {
+    const spent = Math.max(0, Math.min(120000, Math.round(ms)));
+    if (spent < 1000) return;
+    const headers = { 'Content-Type': 'application/json' };
+    const token = csrf();
+    if (token) headers['X-CSRF-Token'] = token;
+    fetch('/api/presence', {
+      method: 'POST',
+      headers,
+      credentials: 'same-origin',
+      keepalive: true,
+      body: JSON.stringify({ ms: spent })
+    }).catch(() => {});
+  }
+  function flush(force) {
+    const now = Date.now();
+    const elapsed = now - stamp;
+    stamp = now;
+    if (force || document.visibilityState === 'visible') send(elapsed);
+  }
+  function arm() {
+    if (timer) clearInterval(timer);
+    timer = 0;
+    stamp = Date.now();
+    if (document.visibilityState !== 'visible') return;
+    timer = setInterval(() => flush(false), tickMs);
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flush(true);
+    arm();
+  });
+  window.addEventListener('pagehide', () => flush(true));
+  arm();
+})();
+

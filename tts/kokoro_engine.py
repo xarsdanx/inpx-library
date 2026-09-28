@@ -9,6 +9,7 @@ import sys
 import threading
 
 import numpy as np
+import prosody
 import torch
 
 ROOT = os.environ.get("KOKORO_RU_DIR", "/opt/tts-models/kokoro-ru")
@@ -418,8 +419,12 @@ def _lengthen_a_before_u(ipa):
 
 
 def _ru_phrase(speaker, text):
-    marked = _g2p._accent.process_all(text)
-    marked = _sky_nebo(text, marked)
+    # Плюс уже поставил общий словарь. Повторный разбор сдвигает ударение.
+    if "+" in str(text or ""):
+        marked = text
+    else:
+        marked = _g2p._accent.process_all(text)
+        marked = _sky_nebo(text, marked)
     ipa, _oov = _g2p.phonemize_accented(marked)
     ipa = "".join(ch for ch in ipa if ch in _g2p.vocab or ch == " ")
     ipa = " ".join(ipa.split())
@@ -468,7 +473,7 @@ def synthesize(lang, speaker, text):
                     raise LookupError(lang)
                 if audio is None or audio.size < 100:
                     continue
-                audio = _trim_silence(audio)
+                audio = _trim_silence(prosody.shape_comma_intonation(audio, sentence, 24000))
                 if audio.size < 100:
                     continue
                 if pieces:

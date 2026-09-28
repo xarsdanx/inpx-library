@@ -18,6 +18,7 @@ import numpy as np
 import torch
 
 import kokoro_engine
+import prosody
 
 HOST = "0.0.0.0"
 PORT = 8095
@@ -867,24 +868,27 @@ def _trim_silence(samples, rate=SAMPLE_RATE):
 def _apply_v5(text):
     if v5_model is None:
         raise RuntimeError("silero 5.5 missing")
+    # Плюс уже стоит словарём RUAccent. Своё ударение Silero 5.5 его перебьёт.
+    honored = "+" in text
+    has_yo = "ё" in text.lower()
     with infer_lock:
         try:
             audio = v5_model.apply_tts(
                 text=text,
                 speaker="kseniya",
                 sample_rate=SAMPLE_RATE,
-                put_accent=True,
-                put_yo=True,
-                put_stress_homo=True,
-                put_yo_homo=True,
+                put_accent=not honored,
+                put_yo=not has_yo,
+                put_stress_homo=not honored,
+                put_yo_homo=not has_yo,
             )
         except TypeError:
             audio = v5_model.apply_tts(
                 text=text,
                 speaker="kseniya",
                 sample_rate=SAMPLE_RATE,
-                put_accent=True,
-                put_yo=True,
+                put_accent=not honored,
+                put_yo=not has_yo,
             )
     return _as_audio(audio)
 
@@ -894,7 +898,7 @@ def _speak_v5(text):
     gap = np.zeros(int(SAMPLE_RATE * 0.06), dtype=np.float32)
     chunks = []
     for part in parts:
-        audio = _trim_silence(_apply_v5(part))
+        audio = _trim_silence(prosody.shape_comma_intonation(_apply_v5(part), part, SAMPLE_RATE))
         if audio.size < 100:
             continue
         if chunks:
@@ -926,11 +930,15 @@ def _apply_tts(model, text, speaker, silero_stress):
     return _as_audio(audio)
 
 
+def _pieces_text(pieces):
+    return " ".join(part for part, _flag in pieces if part)
+
+
 def render(lang, speaker, pieces, engine="v4"):
     if engine == "v5":
-        return _speak_v5(pieces[0][0])
+        return _speak_v5(_pieces_text(pieces))
     if engine == "kokoro":
-        return _speak_kokoro(pieces[0][0])
+        return _speak_kokoro(_pieces_text(pieces))
     if lang == "ru":
         try:
             model = ru_pool.get(timeout=SLOT_WAIT_S)
@@ -941,7 +949,7 @@ def render(lang, speaker, pieces, engine="v4"):
             chunks = []
             for text, silero_stress in pieces:
                 audio = _apply_tts(model, text, speaker, silero_stress)
-                audio = _trim_silence(audio)
+                audio = _trim_silence(prosody.shape_comma_intonation(audio, text, SAMPLE_RATE))
                 if chunks:
                     chunks.append(gap)
                 chunks.append(audio)
@@ -984,17 +992,19 @@ def synthesize(lang, speaker, text):
         chosen = pick_speaker(lang, speaker)
         if not chosen:
             raise LookupError(lang)
-        pieces = accentize(text) if lang == "ru" else [(text, False)]
     else:
         chosen = speaker
+    if lang == "ru":
+        pieces = accentize(text)
+    else:
         pieces = [(text, False)]
     if not pieces:
         raise ValueError("empty")
     spoken = "\n".join(part for part, _flag in pieces)
     flags = [flag for _part, flag in pieces]
-    if engine == "v5":
+    if all(flags) and engine == "v5":
         stress_name = "silero5"
-    elif engine == "kokoro":
+    elif all(flags) and engine == "kokoro":
         stress_name = "kokoro"
     elif all(flags):
         stress_name = "silero"
@@ -1002,7 +1012,7 @@ def synthesize(lang, speaker, text):
         stress_name = "mixed"
     else:
         stress_name = "ruaccent"
-    key = hashlib.sha256(f"{engine}|{lang}|{chosen}|{SAMPLE_RATE}|s4|{spoken}".encode("utf-8")).hexdigest()
+    key = hashlib.sha256(f"{engine}|{lang}|{chosen}|{SAMPLE_RATE}|s6|{spoken}".encode("utf-8")).hexdigest()
     path = cache_file(key)
     if os.path.isfile(path) and os.path.getsize(path) > 44:
         return path, True
@@ -1019,7 +1029,7 @@ def synthesize(lang, speaker, text):
         os.replace(tmp, path)
         trim_cache()
         print(
-            f"synth lang={lang} speaker={chosen} chars={len(text)} parts={len(pieces)} ms={int((time.time()-started)*1000)} stress={stress_name}",
+            f"synth lang={lang} speaker={chosen} chars={len(text)} parts={len(pieces)} ms={int((time.time()-started)*1000)} stress={stress_name} plus={spoken.count('+')} commas={spoken.count(',') + spoken.count(';') + spoken.count(':')}",
             flush=True,
         )
         return path, False

@@ -1285,7 +1285,7 @@ import {
     const d = new DOMParser().parseFromString(ssmlStr, 'application/xml');
     if (d.querySelector('parsererror')) {
       const plain = ssmlToPlain(ssmlStr);
-      return plain ? [{ mark: null, text: plain }] : [];
+      return plain ? [{ mark: null, text: plain, blockEnd: true }] : [];
     }
     const root = d.documentElement;
     if (!root) return [];
@@ -1312,9 +1312,20 @@ import {
     if (tail) parts.push({ mark: null, text: tail });
     if (!parts.length) {
       const plain = ssmlToPlain(ssmlStr);
-      if (plain) return [{ mark: null, text: plain }];
+      if (plain) return [{ mark: null, text: plain, blockEnd: true }];
     }
+    if (parts.length) parts[parts.length - 1].blockEnd = true;
     return parts;
+  }
+
+  /** Заголовок и абзац без точки всё равно заканчиваются, как предложение. */
+  function asFinishedThought(text) {
+    let t = String(text || '').trim();
+    if (!t || /[.!?…]["»”’']*$/.test(t)) return t;
+    if (!/[0-9A-Za-z\u0400-\u04FF]/.test(t)) return t;
+    t = t.replace(/[:;,]+$/u, '').replace(/[—–\-]+$/u, '').trim();
+    if (!t || /[.!?…]$/.test(t)) return t || String(text || '').trim();
+    return t + '.';
   }
 
   function getReaderTtsLang() {
@@ -1842,8 +1853,10 @@ import {
       let guard = 0;
       while (guard++ < 12) {
         while (cursor < parts.length && bits.length < 16) {
-          const t = String((parts[cursor] && parts[cursor].text) || '').trim();
-          if (!t) { cursor++; continue; }
+          const part = parts[cursor];
+          const raw = String((part && part.text) || '').trim();
+          if (!raw) { cursor++; continue; }
+          const t = part.blockEnd ? asFinishedThought(raw) : raw;
           const len = bits.join(' ').length;
           const nextLen = len + (len ? 1 : 0) + t.length;
           if (bits.length && len >= 420 && nextLen > 560) {

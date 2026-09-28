@@ -1229,7 +1229,7 @@ ${csrfToken ? `<meta name="csrf-token" content="${escapeHtml(csrfToken)}">` : ''
 
 <script src="/book-ref.js?v=${STATIC_ASSET_VERSION}" defer></script>
 <script>window.__READER_BOOK_ID=${JSON.stringify(book.id).replace(/</g, '\\u003c')};window.__READER_BOOK_EXT=${JSON.stringify(ext).replace(/</g, '\\u003c')}</script>
-<script type="module" src="/reader.js?v=20260927i"></script>
+<script type="module" src="/reader.js?v=20260927j"></script>
 </body>
 </html>`;
 }
